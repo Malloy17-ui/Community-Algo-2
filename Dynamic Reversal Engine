@@ -1,0 +1,130 @@
+//@version=6
+indicator("MalloyAlgos: Dynamic Reversal Engine — Scored Continuation", overlay=true, max_lines_count=500, max_labels_count=500)
+
+// ========================= Inputs
+groupCore   = "Core"
+lenBase     = input.int(50,  "Baseline Length", minval=1, group=groupCore)
+lenSignal   = input.int(21,  "Signal Smoothing", minval=1, group=groupCore)
+atrLen      = input.int(14,  "ATR Length", minval=1, group=groupCore)
+atrMult     = input.float(1.8, "Ribbon Thickness Multiplier", step=0.1, group=groupCore)
+
+groupLogic  = "Entry Logic"
+lookbackPB  = input.int(5,   "Pullback must tag ribbon within last N bars", minval=1, group=groupLogic)
+needSlope   = input.bool(true, "Require Slope in Trend Direction", group=groupLogic)
+cooldown    = input.int(8,   "Bars before next signal (cooldown)", minval=0, group=groupLogic)
+minBodyATR  = input.float(0.25, "Min Body Size (in ATR units)", step=0.05, group=groupLogic)
+useVol      = input.bool(false, "Use Volume Filter", group=groupLogic)
+volLen      = input.int(20,  "Volume SMA Length", minval=1, group=groupLogic)
+volMult     = input.float(1.2, "Min vol/SMA Ratio (if filter ON)", step=0.1, group=groupLogic)
+
+groupScore  = "Signal Strength Score (0–100)"
+useScoreGate= input.bool(true,  "Require Minimum Score to Print", group=groupScore)
+minScore    = input.int(60,     "Minimum Score", minval=0, maxval=100, group=groupScore)
+wSlope      = input.float(0.15, "Weight: Slope Alignment", step=0.05, group=groupScore)
+wDepth      = input.float(0.20, "Weight: Pullback Depth",  step=0.05, group=groupScore)
+wBreak      = input.float(0.25, "Weight: Directional Break", step=0.05, group=groupScore)
+wBody       = input.float(0.20, "Weight: Body vs ATR", step=0.05, group=groupScore)
+wVol        = input.float(0.20, "Weight: Volume Impulse", step=0.05, group=groupScore)
+
+groupViz    = "Visuals"
+showRibbon  = input.bool(true,  "Show Ribbon", group=groupViz)
+showSignals = input.bool(true,  "Show Signal Labels", group=groupViz)
+decimals    = input.int(0, "Score Decimals on Label (0–2)", minval=0, maxval=2, group=groupViz)
+
+// ========================= Helpers
+normalize(x, a, b) =>
+    x <= a ? 0.0 : x >= b ? 1.0 : (x - a) / math.max(1e-10, b - a)
+clamp01(x) =>
+    x < 0 ? 0.0 : x > 1 ? 1.0 : x
+fmtPct(score) =>
+    f = math.pow(10.0, decimals)
+    rounded = math.round(score * f) / f
+    str.tostring(rounded) + "%"
+
+// ========================= Core
+base   = ta.ema(close, lenBase)
+signal = ta.ema(base,  lenSignal)
+atr    = ta.atr(atrLen)
+upperBand = signal + atr * atrMult
+lowerBand = signal - atr * atrMult
+
+trendUp   = close > signal
+trendDown = close < signal
+slopeUp   = signal > signal[1]
+slopeDown = signal < signal[1]
+
+body      = math.abs(close - open)
+bodyOK    = body >= atr * minBodyATR
+volS      = ta.sma(volume, volLen)
+volOK     = not useVol or (volume / math.max(1.0, volS)) >= volMult
+
+touchedLower = ta.lowest(low,  lookbackPB) <= lowerBand
+touchedUpper = ta.highest(high, lookbackPB) >= upperBand
+releaseLong  = ta.crossover(close, signal)
+releaseShort = ta.crossunder(close, signal)
+breakUp      = close > high[1]
+breakDown    = close < low[1]
+
+// ========================= Feature scores
+sSlopeL   = clamp01((trendUp and (not needSlope or slopeUp)) ? 1.0 : 0.0)
+depthLraw = (signal - low) / math.max(1e-10, atr * atrMult)
+sDepthL   = clamp01(depthLraw)
+sBreakL   = clamp01((close - high[1]) / math.max(1e-10, atr))
+sBody     = clamp01(body / math.max(1e-10, atr))
+sVol      = clamp01(normalize(volume / math.max(1.0, volS), volMult, volMult + 1.0))
+
+sSlopeS   = clamp01((trendDown and (not needSlope or slopeDown)) ? 1.0 : 0.0)
+depthSraw = (high - signal) / math.max(1e-10, atr * atrMult)
+sDepthS   = clamp01(depthSraw)
+sBreakS   = clamp01((low[1] - close) / math.max(1e-10, atr))
+
+wSum = math.max(1e-10, wSlope + wDepth + wBreak + wBody + wVol)
+scoreLong  = 100 * (wSlope*sSlopeL + wDepth*sDepthL + wBreak*sBreakL + wBody*sBody + wVol*sVol) / wSum
+scoreShort = 100 * (wSlope*sSlopeS + wDepth*sDepthS + wBreak*sBreakS + wBody*sBody + wVol*sVol) / wSum
+passScoreL = not useScoreGate or (scoreLong  >= minScore)
+passScoreS = not useScoreGate or (scoreShort >= minScore)
+
+// ========================= Signals
+longRaw  = trendUp and (not needSlope or slopeUp) and touchedLower and releaseLong and breakUp and bodyOK and volOK and passScoreL
+shortRaw = trendDown and (not needSlope or slopeDown) and touchedUpper and releaseShort and breakDown and bodyOK and volOK and passScoreS
+
+var int lastSig = na
+canFire = na(lastSig) or (bar_index - lastSig > cooldown)
+longSignal  = showSignals and longRaw  and canFire and barstate.isconfirmed
+shortSignal = showSignals and shortRaw and canFire and barstate.isconfirmed
+if longSignal or shortSignal
+    lastSig := bar_index
+
+// ========================= Visuals
+bullColor  = color.new(color.rgb(0, 230, 255), 0)
+bearColor  = color.new(color.rgb(255, 70, 70), 0)
+neutralCol = color.new(color.rgb(160, 120, 255), 0)
+barcolor(trendUp ? bullColor : trendDown ? bearColor : neutralCol)
+
+// Ribbon
+fillColorUp   = color.new(color.rgb(0, 180, 230), 80)
+fillColorDown = color.new(color.rgb(200, 60, 60), 80)
+midCol  = showRibbon ? color.new(color.white, 0) : na
+edgeCol = showRibbon ? (trendUp ? fillColorUp : fillColorDown) : na
+pMid = plot(signal,    color=midCol,  linewidth=2,  title="Midline")
+pUp  = plot(upperBand, color=edgeCol, linewidth=1,  title="UpperBand")
+pDn  = plot(lowerBand, color=edgeCol, linewidth=1,  title="LowerBand")
+fill(pUp, pDn, color=showRibbon ? (trendUp ? fillColorUp : fillColorDown) : na, title="RibbonFill")
+
+// Marker shapes (const text) + dynamic score labels
+plotshape(longSignal,  title="BUY Marker",  style=shape.triangleup,   location=location.belowbar, color=color.new(color.rgb(0, 230, 255),0), size=size.tiny)
+plotshape(shortSignal, title="SELL Marker", style=shape.triangledown, location=location.abovebar, color=color.new(color.rgb(255, 70, 70),0), size=size.tiny)
+
+if longSignal
+    label.new(bar_index, low,  "BUY "  + fmtPct(scoreLong),  xloc=xloc.bar_index, yloc=yloc.price, style=label.style_label_up,   textcolor=color.black, color=color.new(color.rgb(0, 230, 255), 0))
+if shortSignal
+    label.new(bar_index, high, "SELL " + fmtPct(scoreShort), xloc=xloc.bar_index, yloc=yloc.price, style=label.style_label_down, textcolor=color.black, color=color.new(color.rgb(255, 70, 70), 0))
+
+// ========================= HUD (single-line string to avoid continuation issues)
+var label info = na
+if na(info)
+    info := label.new(bar_index, close, "", xloc = xloc.bar_index, yloc = yloc.price, style = label.style_label_right, textcolor = color.white, color = color.new(color.black, 0), size = size.tiny)
+label.set_x(info, bar_index)
+label.set_y(info, close)
+infoText = "APEX FLOW RIBBON v1.5b — Scored Continuation | PB≤" + str.tostring(lookbackPB) + " | Body≥" + str.tostring(minBodyATR) + " ATR | Cooldown " + str.tostring(cooldown) + (useVol ? " | Vol≥" + str.tostring(volMult) + "×SMA" : "") + (useScoreGate ? " | MinScore " + str.tostring(minScore) : "")
+label.set_text(info, infoText)
